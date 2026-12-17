@@ -45,6 +45,7 @@
 #include "swift/SIL/Test.h"
 #include "swift/SILOptimizer/Analysis/DeadEndBlocksAnalysis.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
+#include "swift/SILOptimizer/Utils/StackNesting.h"
 #include "swift/SILOptimizer/Analysis/SimplifyInstruction.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
@@ -1028,7 +1029,18 @@ bool SimplifyCFG::tryJumpThreading(BranchInst *BI) {
   // operation and whether the block is small enough to be worth duplicating.
   int copyCosts = 0;
   BasicBlockCloner Cloner(DestBB, PM);
+  // An alloc_stack can't be cloned, but one without operands can be hoisted
+  // into DestBB's immediate dominator, which still dominates all of its uses.
+  // Without this, a join block that starts with an alloc_stack (as address
+  // lowering produces) can never be jump threaded.
+  SmallVector<AllocStackInst *, 2> allocsToHoist;
   for (auto &inst : *DestBB) {
+    if (auto *asi = dyn_cast<AllocStackInst>(&inst)) {
+      if (!asi->getAllOperands().empty())
+        return false;
+      allocsToHoist.push_back(asi);
+      continue;
+    }
     copyCosts += getThreadingCost(&inst);
     if (ThreadingBudget <= copyCosts)
       return false;
@@ -1038,6 +1050,40 @@ bool SimplifyCFG::tryJumpThreading(BranchInst *BI) {
     if (!Cloner.canCloneInstruction(&inst))
       return false;
   }
+  if (!allocsToHoist.empty()) {
+    DominanceInfo domInfo(&Fn);
+    auto *destNode = domInfo.getNode(DestBB);
+    auto *idomNode = destNode ? destNode->getIDom() : nullptr;
+    if (!idomNode)
+      return false;
+    SILBasicBlock *hoistBB = idomNode->getBlock();
+    for (auto *asi : allocsToHoist) {
+      // The allocation now dominates paths that never reach its old
+      // deallocations, so replace them with deallocations at the boundary of
+      // the region the allocation dominates.
+      SmallVector<SILInstruction *, 4> oldDeallocs;
+      for (auto *user : asi->getUsers())
+        if (isa<DeallocStackInst>(user))
+          oldDeallocs.push_back(user);
+      for (auto *dealloc : oldDeallocs)
+        dealloc->eraseFromParent();
+      asi->moveBefore(hoistBB->getTerminator());
+    }
+    SmallVector<SILBasicBlock *, 4> boundary;
+    computeDominatedBoundaryBlocks(hoistBB, &domInfo, boundary);
+    for (SILBasicBlock *block : boundary) {
+      // Values need not be deallocated on paths that end in `unreachable`.
+      if (DeadEndBlocks::triviallyEndsInUnreachable(block))
+        continue;
+      SILBuilderWithScope builder(block->getTerminator());
+      for (auto *asi : llvm::reverse(allocsToHoist))
+        builder.createDeallocStack(asi->getLoc(), asi);
+    }
+    // The hoisted allocations may now enclose other stack allocations that
+    // were previously nested inside them.
+    StackNesting::fixNesting(&Fn);
+  }
+
   LLVM_DEBUG(llvm::dbgs() << "jump thread from bb" << SrcBB->getDebugID()
                           << " to bb" << DestBB->getDebugID() << '\n');
 
