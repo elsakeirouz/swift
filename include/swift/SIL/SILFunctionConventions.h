@@ -311,7 +311,15 @@ public:
 
   /// Get the error result type.
   SILType getSILErrorType(TypeExpansionContext context) {
-    return getSILType(funcTy->getErrorResult(), context);
+    auto errorTy = getSILType(funcTy->getErrorResult(), context);
+    // Without lowered addresses the error is always a direct value; see
+    // getNumIndirectSILErrorResults() and getIndirectErrorResult(). Don't let
+    // isIndirectSILResult()'s opened-existential-with-Error special case turn
+    // it into an address, as it does for a `Failure` associated type of an
+    // opened existential.
+    if (!useLoweredAddresses())
+      return errorTy.getObjectType();
+    return errorTy;
   }
 
   bool isTypedError() const;
